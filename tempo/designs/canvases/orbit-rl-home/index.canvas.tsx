@@ -16,10 +16,16 @@ import LabelSettings from "./LabelSettings";
 export default function OrbitRlHomeCanvas() {
   return (
     <Canvas name="Orbit RL Home" backgroundColor="#232323">
-      <Storyboard id="RLHome" component={RLHome} name="01 · Overview" layout={{ x: 740, y: 0 }} />
-      <Storyboard id="Configure" component={RLHome} props={{ initialScreen: "configure" }} name="02 · Configure a run" layout={{ x: 740, y: 1060 }} />
+      <Storyboard id="RLHome" component={RLHome} name="01 · Overview" layout={{ x: 740, y: 0 }}
+        vrt
+      />
+      <Storyboard id="Configure" component={RLHome} props={{ initialScreen: "configure" }} name="02 · Configure a run" layout={{ x: 740, y: 1060 }}
+        vrt
+      />
       <Storyboard id="Training" component={RLHome} props={{ initialScreen: "training" }} name="03 · Monitor training" layout={{ x: 740, y: 2120 }} />
-      <Storyboard id="Results" component={RLHome} props={{ initialScreen: "results" }} name="04 · Review results" layout={{ x: 740, y: 3180 }} />
+      <Storyboard id="Results" component={RLHome} props={{ initialScreen: "results" }} name="04 · Review results" layout={{ x: 740, y: 3180 }}
+        vrt
+      />
       <Storyboard id="Compare" component={RLHome} props={{ initialScreen: "compare" }} name="05 · Compare seeds" layout={{ x: 740, y: 4240 }} />
       <Storyboard id="FirstRun" component={RLHome} props={{ initialScreen: "first-run" }} name="First-run empty state" layout={{ x: 3000, y: 0 }} />
       <Storyboard id="Environments" component={RLHome} props={{ initialScreen: "environments" }} name="Environment library" layout={{ x: 3000, y: 1060 }} />
