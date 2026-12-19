@@ -1,0 +1,160 @@
+# Written by Tempo visual-review onboarding (visual_review_init). The pnpm
+# setup and the two install lines are the package-manager-specific part;
+# init rewrites them for npm / yarn / bun. Keep every
+# `npx --yes @tempo-ai/visual-review@latest …` line as it is: Tempo's own
+# repository runs these exact commands, so each release is exercised there
+# before it reaches you. The CLI comes from npm, never from this checkout;
+# the checkout's own install scripts and canvas host do run inside the job
+# (as in any CI), so treat it like your other workflows.
+name: Visual Review
+
+on:
+  pull_request:
+    # labeled/unlabeled: the bypass label takes effect (and is revocable)
+    # without pushing a new commit.
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+  push:
+    # Your default branch: pushes here publish the baseline PRs compare against.
+    branches: [main]
+
+permissions:
+  contents: read
+  # Compatibility with older CLIs during rollout; the current CLI publishes
+  # all statuses through the Tempo GitHub App instead of this token.
+  statuses: write
+  pull-requests: write
+  # GitHub OIDC is the only credential Tempo accepts. No secret is stored.
+  id-token: write
+
+concurrency:
+  # A new push never queues behind a stale run. Label events get their own
+  # group so an unrelated label added mid-capture cannot cancel it.
+  group: visual-review-${{ github.event.pull_request.number || github.sha }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && 'label' || 'code' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # `visual-review:bypass` label — the incident escape hatch. Posts success
+  # and skips capture entirely.
+  bypass:
+    if: >-
+      github.event_name == 'pull_request'
+      && contains(github.event.pull_request.labels.*.name, 'visual-review:bypass')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: npx --yes @tempo-ai/visual-review@latest report --bypass --sha ${{ github.event.pull_request.head.sha }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # `<!-- tempo-no-visual-change -->` in the PR body — a 100%-certainty claim
+  # that the PR changes no UI and no tested storyboard. Posts success and
+  # skips capture.
+  no-visual-change:
+    if: >-
+      github.event_name == 'pull_request'
+      && !contains(github.event.pull_request.labels.*.name, 'visual-review:bypass')
+      && contains(github.event.pull_request.body, '<!-- tempo-no-visual-change -->')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: npx --yes @tempo-ai/visual-review@latest report --no-visual-change --pr ${{ github.event.pull_request.number }} --sha ${{ github.event.pull_request.head.sha }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  capture:
+    # Pushes to the default branch, real code events without either skip
+    # declaration, and bypass-label removal (to restore the real gate).
+    if: >-
+      !cancelled()
+      && (
+        github.event_name == 'push'
+        || (
+          contains(fromJSON('["opened","synchronize","reopened","edited"]'), github.event.action)
+          && !contains(github.event.pull_request.labels.*.name, 'visual-review:bypass')
+          && !contains(github.event.pull_request.body, '<!-- tempo-no-visual-change -->')
+        )
+        || (
+          github.event.action == 'unlabeled'
+          && github.event.label.name == 'visual-review:bypass'
+          && !contains(github.event.pull_request.body, '<!-- tempo-no-visual-change -->')
+        )
+      )
+    runs-on: ubuntu-24.04
+    # A PR may first wait for another run's baseline and then render both the
+    # merge-base and its own head.
+    timeout-minutes: 90
+    outputs:
+      status_url: ${{ steps.capture.outputs.status_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history: the merge-base ancestor chain is the baseline key.
+          fetch-depth: 0
+          # Capture the PR head, not GitHub's synthetic merge commit.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      # Announces intent before dependency/browser setup so stacked PRs wait
+      # on the baseline lease instead of duplicating a capture. Purely an
+      # optimization, so a registry hiccup must not fail the run.
+      - run: npx --yes @tempo-ai/visual-review@latest claim || echo "::warning::capture claim announcement unavailable; capture claims after setup"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # The canvas host under `tempo/` is its own package. Capture never
+      # mutates this checkout (TEMPO_DEVSERVER_PROTECTED_ROOTS below), so the
+      # host's dependencies are installed here, explicitly.
+      - run: cd tempo && npm install
+
+      # Chromium matching the CLI's own pinned playwright, plus its shared
+      # libraries on Linux.
+      - run: npx --yes @tempo-ai/visual-review@latest install-browsers
+
+      - uses: actions/cache@v4
+        with:
+          path: tempo/node_modules/.vite
+          key: visual-review-vite-${{ runner.os }}-${{ hashFiles('**/package-lock.json') }}
+
+      # `capture` infers PR-vs-main, head SHA, branch, merge-base and
+      # repository from GitHub's event payload and the standard GITHUB_*
+      # environment, and authenticates with short-lived OIDC tokens it mints
+      # itself.
+      - id: capture
+        run: npx --yes @tempo-ai/visual-review@latest capture --parallel 2
+        env:
+          # Forbid the capture's canvas-host supervisor from running package
+          # manager installs or updates inside this checkout; those would
+          # churn the Vite cache mid-run and rewrite lockfiles.
+          TEMPO_DEVSERVER_PROTECTED_ROOTS: ${{ github.workspace }}
+
+      # A finished capture has already consumed its claim; this only releases
+      # a lease left behind by a setup failure or cancellation.
+      - if: always()
+        run: npx --yes @tempo-ai/visual-review@latest claim --release || echo "::warning::capture claim release unavailable; the lease expires on its own"
+
+      - if: failure() && github.event_name == 'pull_request'
+        run: npx --yes @tempo-ai/visual-review@latest report --fallback-failure --sha ${{ github.event.pull_request.head.sha }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # Polls the run until Tempo has compared it, then posts the sticky PR
+  # comment. Tempo's GitHub App owns every status, including declarations,
+  # failures, and portal approvals — no CI re-run needed for an approval.
+  report:
+    needs: capture
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - run: npx --yes @tempo-ai/visual-review@latest report --status-url "${{ needs.capture.outputs.status_url }}" --pr ${{ github.event.pull_request.number }} --sha ${{ github.event.pull_request.head.sha }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      # A crashed report must not strand the check at pending. Only stomps
+      # pending/absent — a verdict Tempo already delivered stays.
+      - if: failure()
+        run: npx --yes @tempo-ai/visual-review@latest report --fallback-failure --sha ${{ github.event.pull_request.head.sha }}
+        env:
+          GH_TOKEN: ${{ github.token }}
